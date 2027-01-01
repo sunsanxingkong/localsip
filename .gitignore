@@ -1,0 +1,8 @@
+*.apk
+*.idsig
+*.keystore
+android/build/
+android/src/com/localsip/app/CertData.java
+server/localsip.log
+server/localsip.pid
+__pycache__/
