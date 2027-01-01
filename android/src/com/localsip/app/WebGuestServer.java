@@ -10,6 +10,7 @@ import android.media.MediaRecorder;
 import android.util.Base64;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -18,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ArrayBlockingQueue;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
@@ -39,10 +41,16 @@ final class WebGuestServer {
         void onGuestAccepted();
         void onGuestHangup(String detail);
         void onGuestDisconnected();
+        void onGuestListRequest();
+        void onGuestCallDevice(String ext, String ip, int port);
+        void onGuestDtmf(char digit);
+        void onGuestVideo(byte[] jpeg);
+        void onGuestCameraOff();
         void onLog(String line);
     }
 
     static final int PORT = 8443;
+    static volatile int activePort = PORT;
 
     // Self-signed PKCS12 generated at build time (see build.sh /
     // CertData.java, which is not committed). Browsers warn once;
@@ -54,16 +62,19 @@ final class WebGuestServer {
     private final Listener listener;
     private volatile boolean running;
     private SSLServerSocket serverSocket;
-    private Socket guestSocket;
-    private OutputStream guestOut;
-    private final Object sendLock = new Object();
+    private volatile Socket guestSocket;
+    private volatile Writer writer;
     private volatile boolean guestConnected;
     private volatile boolean inCall;
-    private AudioRecord recorder;
-    private AudioTrack player;
-    private Thread sendThread;
-    private Thread playThread;
-    private final LinkedBlockingQueue<byte[]> playQueue = new LinkedBlockingQueue<>();
+    private volatile int audioSession;
+    private volatile boolean muted;
+    private final LinkedBlockingQueue<byte[]> playQueue = new LinkedBlockingQueue<>(12);
+    private final LinkedBlockingQueue<byte[]> bridgeQueue =
+            new LinkedBlockingQueue<>(12);
+    private volatile boolean bridgeMode;
+    private volatile boolean ringPending;
+    private boolean incoming, outgoing;
+    private byte[] page;
 
     WebGuestServer(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -73,6 +84,7 @@ final class WebGuestServer {
     boolean isRunning() { return running; }
     boolean isGuestConnected() { return guestConnected; }
     boolean isInCall() { return inCall; }
+    void setMuted(boolean value) { muted = value; }
 
     synchronized void start() {
         if (running) return;
@@ -94,6 +106,13 @@ final class WebGuestServer {
 
     private void acceptLoop() {
         try {
+            try (InputStream html = context.getAssets().open("guest.html")) {
+                ByteArrayOutputStream body = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                int n;
+                while ((n = html.read(buffer)) != -1) body.write(buffer, 0, n);
+                page = body.toByteArray();
+            }
             byte[] p12 = Base64.decode(CERT_B64, Base64.DEFAULT);
             KeyStore ks = KeyStore.getInstance("PKCS12");
             ks.load(new ByteArrayInputStream(p12), "localsip".toCharArray());
@@ -105,8 +124,19 @@ final class WebGuestServer {
             serverSocket = (SSLServerSocket) ssl.getServerSocketFactory()
                     .createServerSocket();
             serverSocket.setReuseAddress(true);
-            serverSocket.bind(new InetSocketAddress(PORT));
-            listener.onLog("网页通话服务已开 https://本机IP:" + PORT + "/");
+            Exception bindError = null;
+            for (int port = PORT; port < PORT + 8; port++) {
+                try {
+                    serverSocket.bind(new InetSocketAddress(port));
+                    activePort = port;
+                    bindError = null;
+                    break;
+                } catch (Exception e) {
+                    bindError = e;
+                }
+            }
+            if (bindError != null) throw bindError;
+            listener.onLog("网页通话服务已开 https://本机IP:" + activePort + "/");
         } catch (Exception e) {
             running = false;
             listener.onLog("网页通话服务启动失败: " + e);
@@ -145,29 +175,24 @@ final class WebGuestServer {
                 out.write(response.getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 socket.setSoTimeout(0);
-                // one guest at a time: replace any previous guest
-                closeGuest();
+                socket.setTcpNoDelay(true);
                 synchronized (this) {
-                    guestSocket = socket;
-                    guestOut = out;
-                    guestConnected = true;
-                }
-                listener.onGuestConnected(
-                        socket.getInetAddress().getHostAddress());
-                wsLoop(socket, in);
-                boolean wasInCall = inCall;
-                stopAudio();
-                synchronized (this) {
-                    if (guestSocket == socket) {
-                        guestSocket = null;
-                        guestOut = null;
-                        guestConnected = false;
+                    // Another page must not inherit an answered call or its camera.
+                    if (!running || incoming || outgoing || inCall) {
+                        socket.close();
+                        return;
                     }
+                    closeGuest();
+                    guestSocket = socket;
+                    writer = new Writer(socket, out);
+                    guestConnected = true;
+                    listener.onGuestConnected(socket.getInetAddress().getHostAddress());
                 }
-                if (wasInCall) listener.onGuestHangup("网页访客已挂断");
-                listener.onGuestDisconnected();
+                wsLoop(socket, in);
+            } else if (headers.startsWith("GET /ui/")) {
+                serveUi(headers.split(" ", 3)[1].substring(1).split("\\?", 2)[0], out);
             } else {
-                byte[] body = PAGE.getBytes(StandardCharsets.UTF_8);
+                byte[] body = page;
                 String response = "HTTP/1.1 200 OK\r\n"
                         + "Content-Type: text/html; charset=utf-8\r\n"
                         + "Content-Length: " + body.length + "\r\n"
@@ -179,7 +204,60 @@ final class WebGuestServer {
                 socket.close();
             }
         } catch (Exception e) {
+            if (guestSocket == socket) listener.onLog("网页连接中断: " + e);
+        } finally {
+            synchronized (this) {
+                if (guestSocket == socket) {
+                    boolean active = inCall || incoming || outgoing || bridgeMode;
+                    closeGuest();
+                    if (active) {
+                        stopAudio();
+                        listener.onGuestHangup("网页访客已断开");
+                    }
+                    listener.onGuestDisconnected();
+                }
+            }
             try { socket.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    // Compose and Skiko are local assets. Never load the demo site or depend on
+    // an Internet connection. Stream large Wasm modules rather than buffering.
+    private void serveUi(String path, OutputStream out) throws Exception {
+        InputStream resource = null;
+        boolean compressed = false;
+        if (path.matches("ui/[A-Za-z0-9_./-]+") && !path.contains("..")) {
+            if (path.endsWith(".wasm")) {
+                try {
+                    resource = context.getAssets().open(path + ".gzip.bin");
+                    compressed = true;
+                } catch (java.io.IOException missing) { /* development builds */ }
+            }
+            if (resource == null) {
+                try { resource = context.getAssets().open(path); }
+                catch (java.io.IOException missing) { /* HTML fallback remains usable */ }
+            }
+        }
+        if (resource == null) {
+            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            return;
+        }
+        try (InputStream file = resource) {
+            String type = path.endsWith(".wasm") ? "application/wasm"
+                    : path.endsWith(".js") || path.endsWith(".mjs") ? "text/javascript"
+                    : path.endsWith(".html") ? "text/html; charset=utf-8"
+                    : path.endsWith(".txt") ? "text/plain; charset=utf-8"
+                    : path.endsWith(".css") ? "text/css" : "application/octet-stream";
+            String header = "HTTP/1.1 200 OK\r\nContent-Type: " + type
+                    + (compressed ? "\r\nContent-Encoding: gzip" : "")
+                    + "\r\nContent-Length: " + file.available()
+                    + "\r\nCache-Control: private, max-age=" + (path.endsWith(".html") ? 0 : 3600)
+                    + "\r\nConnection: close\r\n\r\n";
+            out.write(header.getBytes(StandardCharsets.US_ASCII));
+            byte[] buffer = new byte[32768];
+            int n;
+            while ((n = file.read(buffer)) != -1) out.write(buffer, 0, n);
+            out.flush();
         }
     }
 
@@ -222,6 +300,8 @@ final class WebGuestServer {
     // ---------------- WebSocket ----------------
 
     private void wsLoop(Socket socket, InputStream in) throws Exception {
+        ByteArrayOutputStream fragments = null;
+        int messageType = 0;
         while (running && guestSocket == socket) {
             int b0 = in.read();
             if (b0 == -1) return;
@@ -236,7 +316,7 @@ final class WebGuestServer {
                 len = 0;
                 for (int i = 0; i < 8; i++) len = (len << 8) | readByte(in);
             }
-            if (len > 1_000_000) return;
+            if (len < 0 || len > 1_000_000) return;
             byte[] mask = new byte[4];
             if (masked) readFully(in, mask);
             byte[] payload = new byte[(int) len];
@@ -246,22 +326,44 @@ final class WebGuestServer {
                     payload[i] ^= mask[i % 4];
                 }
             }
+            if (opcode < 8 && ((b0 & 128) == 0 || opcode == 0)) {
+                if (opcode != 0) {
+                    messageType = opcode;
+                    fragments = new ByteArrayOutputStream();
+                }
+                if (fragments == null || fragments.size() + len > 1_000_000) return;
+                fragments.write(payload);
+                if ((b0 & 128) == 0) continue;
+                payload = fragments.toByteArray();
+                opcode = messageType;
+                fragments = null;
+            }
+            synchronized (this) {
+                if (socket != guestSocket) return;
+                if (opcode == 8) return;
+                dispatch(opcode, payload);
+            }
+        }
+    }
+
+    private void dispatch(int opcode, byte[] payload) {
             switch (opcode) {
                 case 1: // text
                     handleText(new String(payload, StandardCharsets.UTF_8).trim());
                     break;
                 case 2: // binary audio PCM16 8k
-                    if (inCall) playQueue.offer(payload);
+                    if (inCall && bridgeMode) {
+                        bridgeQueue.offer(payload);
+                    } else if (inCall) {
+                        playQueue.offer(payload);
+                    }
                     break;
-                case 8: // close
-                    return;
                 case 9: // ping
                     wsSend(0xA, payload);
                     break;
                 default:
                     break;
             }
-        }
     }
 
     private int readByte(InputStream in) throws Exception {
@@ -279,28 +381,54 @@ final class WebGuestServer {
         }
     }
 
-    private void wsSend(int opcode, byte[] payload) {
-        synchronized (sendLock) {
-            OutputStream out = guestOut;
-            if (out == null) return;
-            try {
-                out.write(0x80 | opcode);
-                if (payload.length < 126) {
-                    out.write(payload.length);
-                } else if (payload.length < 65536) {
-                    out.write(126);
-                    out.write(payload.length >> 8);
-                    out.write(payload.length);
-                } else {
-                    out.write(127);
-                    for (int i = 7; i >= 0; i--) {
-                        out.write((int) ((long) payload.length >> (8 * i)));
-                    }
-                }
-                out.write(payload);
-                out.flush();
-            } catch (Exception ignored) {}
+    // Exactly one background writer per socket. Never write TLS from the UI
+    // thread, interleave frame bytes, or forward a previous guest's queue.
+    private final class Writer extends Thread {
+        final ArrayBlockingQueue<byte[]> frames = new ArrayBlockingQueue<>(24);
+        final Socket socket;
+        final OutputStream out;
+
+        Writer(Socket socket, OutputStream out) {
+            super("web-guest-tx");
+            this.socket = socket;
+            this.out = out;
+            setDaemon(true);
+            start();
         }
+
+        void enqueue(int opcode, byte[] payload, boolean media) {
+            if (media && frames.size() >= 3) return; // prefer live media to a backlog
+            int len = payload.length, header = len < 126 ? 2 : len < 65536 ? 4 : 10;
+            byte[] frame = new byte[header + len];
+            frame[0] = (byte) (128 | opcode);
+            frame[1] = (byte) (header == 2 ? len : header == 4 ? 126 : 127);
+            for (int i = header - 1; i >= 2; i--, len >>>= 8) frame[i] = (byte) len;
+            System.arraycopy(payload, 0, frame, header, payload.length);
+            if (!frames.offer(frame) && !media) {
+                listener.onLog("网页连接发送拥堵，正在断开");
+                interrupt();
+            }
+        }
+
+        @Override public void run() {
+            try {
+                while (!isInterrupted()) {
+                    out.write(frames.take());
+                    out.flush();
+                }
+            } catch (InterruptedException stopped) {
+                interrupt();
+            } catch (Exception e) {
+                if (guestSocket == socket) listener.onLog("网页发送失败: " + e);
+            } finally {
+                try { socket.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void wsSend(int opcode, byte[] payload) {
+        Writer tx = writer;
+        if (tx != null) tx.enqueue(opcode, payload, opcode == 2);
     }
 
     private void wsSendText(String text) {
@@ -308,20 +436,63 @@ final class WebGuestServer {
     }
 
     private void handleText(String text) {
+        if (text.startsWith("CALLTO:")) {
+            if (incoming || outgoing || inCall) return;
+            String[] parts = text.substring(7).split("\\|");
+            if (parts.length == 3) {
+                try {
+                    int port = Integer.parseInt(parts[2]);
+                    incoming = true;
+                    listener.onGuestCallDevice(parts[0], parts[1], port);
+                } catch (NumberFormatException ignored) {}
+            }
+            return;
+        }
+        if (text.startsWith("VID:")) {
+            if (!inCall || bridgeMode) return;
+            try {
+                listener.onGuestVideo(android.util.Base64.decode(
+                        text.substring(4), android.util.Base64.DEFAULT));
+            } catch (Exception ignored) {}
+            return;
+        }
+        if (text.startsWith("DTMF:") && text.length() == 6) {
+            listener.onGuestDtmf(text.charAt(5));
+            return;
+        }
         switch (text) {
+            case "VIDEO_OFF":
+                if (inCall && !bridgeMode) listener.onGuestCameraOff();
+                break;
             case "CALL":
+                if (incoming || outgoing || inCall) return;
+                incoming = true;
                 listener.onGuestCallRequest();
                 break;
+            case "LIST":
+                listener.onGuestListRequest();
+                break;
+            case "RINGING":
+                ringPending = false;
+                break;
             case "ACCEPT":
+                if (!outgoing) return;
+                outgoing = false;
+                ringPending = false;
                 inCall = true;
+                wsSendText("ACCEPT");
                 startAudio();
                 listener.onGuestAccepted();
                 break;
             case "REJECT":
+                if (!outgoing) return;
+                ringPending = false;
                 stopAudio();
                 listener.onGuestHangup("网页访客拒绝接听");
                 break;
             case "BYE":
+                if (!incoming && !outgoing && !inCall && !bridgeMode) return;
+                ringPending = false;
                 stopAudio();
                 listener.onGuestHangup("网页访客已挂断");
                 break;
@@ -330,46 +501,112 @@ final class WebGuestServer {
         }
     }
 
-    // ---------------- call control (from app UI) ----------------
-
-    void callGuest() {
-        wsSendText("RING");
+    /** Send host-discovered device list to the guest page. */
+    void sendDevices(String encoded) {
+        wsSendText("DEVICES:" + encoded);
     }
 
-    void acceptGuestCall() {
+    synchronized void sendVideo(byte[] jpeg) {
+        if (writer == null || !inCall || bridgeMode) return;
+        String text = "VID:" + Base64.encodeToString(jpeg, Base64.NO_WRAP);
+        writer.enqueue(1, text.getBytes(StandardCharsets.UTF_8), true);
+    }
+
+    synchronized void sendCameraOff() {
+        if (inCall && !bridgeMode) wsSendText("VIDEO_OFF");
+    }
+
+    /** Bridge mode: guest audio goes to a SIP device via the host. */
+    synchronized boolean startBridge() {
+        if (!incoming) return false;
+        bridgeMode = true;
+        bridgeQueue.clear();
+        return true;
+    }
+
+    synchronized void bridgeConnected() {
+        if (!bridgeMode || !incoming) return;
+        incoming = false;
+        inCall = true;
+        wsSendText("ACCEPT");
+    }
+
+    LinkedBlockingQueue<byte[]> bridgeQueue() {
+        return bridgeQueue;
+    }
+
+    synchronized void sendPcm(byte[] pcm) {
+        if (bridgeMode && inCall) wsSend(2, pcm);
+    }
+
+    boolean isBridgeMode() {
+        return bridgeMode;
+    }
+
+    // ---------------- call control (from app UI) ----------------
+
+    synchronized boolean callGuest() {
+        if (!guestConnected || inCall || incoming || outgoing) return false;
+        outgoing = true;
+        ringPending = true;
+        int session = audioSession;
+        wsSendText("RING");
+        Thread retry = new Thread(() -> {
+            for (int i = 0; i < 15 && ringPending && guestConnected
+                    && !inCall; i++) {
+                try {
+                    Thread.sleep(2000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                synchronized (this) {
+                    if (session != audioSession || !ringPending || !outgoing) return;
+                    wsSendText("RING");
+                }
+            }
+        }, "web-ring-retry");
+        retry.setDaemon(true);
+        retry.start();
+        return true;
+    }
+
+    synchronized boolean acceptGuestCall() {
+        if (!incoming || bridgeMode || !guestConnected) return false;
+        incoming = false;
         inCall = true;
         wsSendText("ACCEPT");
         startAudio();
+        return true;
     }
 
-    void rejectGuestCall() {
+    synchronized void rejectGuestCall() {
+        ringPending = false;
         wsSendText("REJECT");
         stopAudio();
     }
 
-    void hangupGuest() {
+    synchronized void hangupGuest() {
+        ringPending = false;
         wsSendText("BYE");
         stopAudio();
     }
 
     private synchronized void closeGuest() {
-        try {
-            if (guestSocket != null) guestSocket.close();
-        } catch (Exception ignored) {}
+        if (writer != null) writer.interrupt();
         guestSocket = null;
-        guestOut = null;
+        writer = null;
         guestConnected = false;
     }
 
     // ---------------- audio bridge ----------------
 
     private synchronized void startAudio() {
-        if (sendThread != null && sendThread.isAlive()) return;
+        int session = ++audioSession;
         AudioManager am = (AudioManager) context.getSystemService(
                 Context.AUDIO_SERVICE);
         if (am != null) am.setMode(AudioManager.MODE_IN_COMMUNICATION);
-        sendThread = new Thread(this::sendLoop, "web-audio-send");
-        playThread = new Thread(this::playLoop, "web-audio-play");
+        Thread sendThread = new Thread(() -> sendLoop(session), "web-audio-send");
+        Thread playThread = new Thread(() -> playLoop(session), "web-audio-play");
         sendThread.setDaemon(true);
         playThread.setDaemon(true);
         sendThread.start();
@@ -377,17 +614,11 @@ final class WebGuestServer {
     }
 
     private synchronized void stopAudio() {
+        audioSession++;
+        ringPending = incoming = outgoing = muted = false;
         inCall = false;
-        if (recorder != null) {
-            try { recorder.stop(); } catch (Exception ignored) {}
-            recorder.release();
-            recorder = null;
-        }
-        if (player != null) {
-            try { player.stop(); } catch (Exception ignored) {}
-            player.release();
-            player = null;
-        }
+        bridgeMode = false;
+        bridgeQueue.clear();
         playQueue.clear();
         AudioManager am = (AudioManager) context.getSystemService(
                 Context.AUDIO_SERVICE);
@@ -397,32 +628,37 @@ final class WebGuestServer {
         }
     }
 
-    private void sendLoop() {
-        int minBuf = AudioRecord.getMinBufferSize(8000,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+    private void sendLoop(int session) {
+        AudioRecord recorder = null;
         try {
+            int minBuf = AudioRecord.getMinBufferSize(8000,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     8000, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, Math.max(minBuf, 3200));
-            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) return;
-            recorder.startRecording();
-        } catch (SecurityException e) {
-            return;
-        }
-        byte[] pcm = new byte[640]; // 40 ms
-        while (inCall) {
-            int read = recorder.read(pcm, 0, pcm.length);
-            if (read <= 0) {
-                if (!inCall) break;
-                continue;
+            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+                throw new IllegalStateException("麦克风未就绪");
             }
-            byte[] frame = new byte[read];
-            System.arraycopy(pcm, 0, frame, 0, read);
-            wsSend(2, frame);
+            recorder.startRecording();
+            byte[] pcm = new byte[640]; // 40 ms
+            while (inCall && session == audioSession) {
+                int read = recorder.read(pcm, 0, pcm.length);
+                if (read < 0) break;
+                synchronized (this) {
+                    if (session != audioSession) break;
+                    if (!muted && read > 0) wsSend(2, java.util.Arrays.copyOf(pcm, read));
+                }
+            }
+        } catch (RuntimeException e) {
+            listener.onLog("网页通话麦克风不可用: " + e);
+        } finally {
+            if (recorder != null) recorder.release();
         }
     }
 
-    private void playLoop() {
+    private void playLoop(int session) {
+        AudioTrack player = null;
+        try {
         int minBuf = AudioTrack.getMinBufferSize(8000,
                 AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
         player = new AudioTrack.Builder()
@@ -439,110 +675,17 @@ final class WebGuestServer {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
         player.play();
-        while (inCall) {
-            try {
-                byte[] frame = playQueue.poll(500,
+        while (inCall && session == audioSession) {
+                byte[] frame = playQueue.poll(80,
                         java.util.concurrent.TimeUnit.MILLISECONDS);
-                if (frame != null && player != null) {
+                if (frame != null && session == audioSession) {
                     player.write(frame, 0, frame.length);
                 }
-            } catch (InterruptedException e) {
-                break;
-            }
+        }
+        } catch (Exception e) {
+            listener.onLog("网页通话播放失败: " + e);
+        } finally {
+            if (player != null) player.release();
         }
     }
-
-    // ---------------- guest web page ----------------
-
-    private static final String PAGE =
-            "<!doctype html><html lang=zh><head><meta charset=utf-8>"
-            + "<meta name=viewport content='width=device-width,initial-scale=1'>"
-            + "<title>LocalSIP 网页通话</title><style>"
-            + "body{font-family:sans-serif;background:linear-gradient(#263238,#00695c);"
-            + "color:#fff;text-align:center;margin:0;padding:48px 20px}"
-            + "h1{font-size:28px}#status{color:#b2dfdb;font-size:17px;min-height:24px}"
-            + "button{font-size:20px;padding:16px 34px;border:0;border-radius:999px;"
-            + "margin:10px;color:#fff;cursor:pointer}"
-            + ".call{background:#2e7d32}.hang{background:#c62828}"
-            + ".avatar{width:110px;height:110px;border-radius:50%;background:#00897b;"
-            + "font-size:52px;line-height:110px;margin:20px auto}</style></head><body>"
-            + "<div class=avatar>☎</div><h1>LocalSIP 网页通话</h1>"
-            + "<p id=status>连接中…</p>"
-            + "<button id=btnCall class=call>📞 开始通话</button>"
-            + "<button id=btnAccept class=call style='display:none'>📞 接听</button>"
-            + "<button id=btnHang class=hang style='display:none'>挂断</button>"
-            + "<script>"
-            + "var ws,ctx,stream,proc,nextTime=0,inCall=false,ringTimer=null;"
-            + "var st=document.getElementById('status');"
-            + "var bCall=document.getElementById('btnCall');"
-            + "var bAcc=document.getElementById('btnAccept');"
-            + "var bHang=document.getElementById('btnHang');"
-            + "function setStatus(t){st.textContent=t;}"
-            + "function show(call,acc,hang){bCall.style.display=call?'':'none';"
-            + "bAcc.style.display=acc?'':'none';bHang.style.display=hang?'':'none';}"
-            + "function connect(){ws=new WebSocket('wss://'+location.host+'/ws');"
-            + "ws.binaryType='arraybuffer';"
-            + "ws.onopen=function(){setStatus('已连接，点「开始通话」就能打');"
-            + "if(location.search.indexOf('auto=1')>=0){bCall.click();}};"
-            + "ws.onclose=function(){setStatus('连接断开，刷新页面重连');stopAudio();show(true,false,false);};"
-            + "ws.onmessage=function(ev){"
-            + "if(typeof ev.data==='string'){handleText(ev.data);}else{playPcm(ev.data);}};}"
-            + "function handleText(t){"
-            + "if(t==='RING'){setStatus('对方来电…');show(false,true,true);beep();"
-            + "ringTimer=setInterval(beep,2000);"
-            + "if(location.search.indexOf('auto=1')>=0){bAcc.click();}}"
-            + "else if(t==='ACCEPT'){inCall=true;setStatus('通话中');show(false,false,true);}"
-            + "else if(t==='REJECT'){setStatus('对方拒绝');stopAudio();show(true,false,false);}"
-            + "else if(t==='BYE'){setStatus('对方已挂断');stopAudio();show(true,false,false);}}"
-            + "function beep(){try{var c=new (window.AudioContext||window.webkitAudioContext)();"
-            + "var o=c.createOscillator(),g=c.createGain();o.frequency.value=880;"
-            + "g.gain.value=0.08;o.connect(g);g.connect(c.destination);o.start();"
-            + "o.stop(c.currentTime+0.4);}catch(e){}}"
-            + "function startAudio(){return navigator.mediaDevices.getUserMedia({audio:"
-            + "{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})"
-            + ".then(function(s){stream=s;"
-            + "ctx=new (window.AudioContext||window.webkitAudioContext)();"
-            + "var src=ctx.createMediaStreamSource(s);"
-            + "proc=ctx.createScriptProcessor(4096,1,1);"
-            + "proc.onaudioprocess=function(e){if(!inCall)return;"
-            + "var input=e.inputBuffer.getChannelData(0);"
-            + "var ratio=ctx.sampleRate/8000;"
-            + "var outLen=Math.floor(input.length/ratio);"
-            + "var pcm=new Int16Array(outLen);"
-            + "for(var i=0;i<outLen;i++){var sum=0,n=0;"
-            + "var start=Math.floor(i*ratio),end=Math.floor((i+1)*ratio);"
-            + "for(var j=start;j<end&&j<input.length;j++){sum+=input[j];n++;}"
-            + "var v=n?sum/n:0;v=Math.max(-1,Math.min(1,v));"
-            + "pcm[i]=v<0?v*32768:v*32767;}"
-            + "if(ws&&ws.readyState===1)ws.send(pcm.buffer);};"
-            + "src.connect(proc);proc.connect(ctx.destination);"
-            + "if(navigator.wakeLock)navigator.wakeLock.request('screen').catch(function(){});"
-            + "});}"
-            + "function playPcm(buf){if(!ctx||!inCall)return;"
-            + "var pcm=new Int16Array(buf);"
-            + "var audioBuf=ctx.createBuffer(1,pcm.length,8000);"
-            + "var ch=audioBuf.getChannelData(0);"
-            + "for(var i=0;i<pcm.length;i++)ch[i]=pcm[i]/32768;"
-            + "var src=ctx.createBufferSource();src.buffer=audioBuf;"
-            + "src.connect(ctx.destination);"
-            + "var now=ctx.currentTime;"
-            + "if(nextTime<now+0.05)nextTime=now+0.05;"
-            + "src.start(nextTime);nextTime+=audioBuf.duration;}"
-            + "function stopAudio(){inCall=false;"
-            + "if(ringTimer){clearInterval(ringTimer);ringTimer=null;}"
-            + "if(proc){try{proc.disconnect();}catch(e){}proc=null;}"
-            + "if(stream){stream.getTracks().forEach(function(t){t.stop();});stream=null;}"
-            + "if(ctx){try{ctx.close();}catch(e){}ctx=null;}nextTime=0;}"
-            + "bCall.onclick=function(){setStatus('请求麦克风…');"
-            + "startAudio().then(function(){inCall=true;ws.send('CALL');"
-            + "setStatus('呼叫中，等待对方接听…');show(false,false,true);})"
-            + ".catch(function(e){setStatus('麦克风被拒绝，请允许后重试');});};"
-            + "bAcc.onclick=function(){if(ringTimer){clearInterval(ringTimer);ringTimer=null;}"
-            + "startAudio().then(function(){inCall=true;ws.send('ACCEPT');"
-            + "setStatus('通话中');show(false,false,true);})"
-            + ".catch(function(e){setStatus('麦克风被拒绝，请允许后重试');});};"
-            + "bHang.onclick=function(){try{ws.send('BYE');}catch(e){}"
-            + "stopAudio();setStatus('已挂断');show(true,false,false);};"
-            + "connect();"
-            + "</script></body></html>";
 }

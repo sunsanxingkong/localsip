@@ -201,6 +201,29 @@ final class LanDiscovery {
         }, "lan-discovery-scan").start();
     }
 
+    /** Hotspot gateway address (ap/swlan interface), or null. */
+    static String hotspotIp() {
+        String fallback = null;
+        try {
+            for (NetworkInterface ni : Collections.list(
+                    NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName().toLowerCase(java.util.Locale.US);
+                if (!name.startsWith("ap") && !name.startsWith("swlan")) {
+                    continue;
+                }
+                for (java.net.InetAddress a : Collections.list(
+                        ni.getInetAddresses())) {
+                    String ip = a.getHostAddress();
+                    if (ip == null || ip.indexOf(':') >= 0) continue;
+                    if (ip.endsWith(".1")) return ip;
+                    fallback = ip;
+                }
+            }
+        } catch (Exception ignored) {}
+        return fallback;
+    }
+
     /** Wi-Fi/Ethernet LAN address, ignoring VPN tunnels and mobile data. */
     static String bestLanIp() {
         String best = null;

@@ -72,8 +72,25 @@ final class SipEngine {
     private int inviteCseq;
     private String inviteBranch = "";
     private boolean iAmCaller;
+    private int dialGeneration;
     private DatagramSocket rtpSocket;
     private RtpAudio rtpAudio;
+    private RtpAudio.PcmSink bridgeSink;
+    private java.util.concurrent.BlockingQueue<byte[]> bridgeSource;
+
+    /** Route call audio to/from an external PCM bridge (web guest). */
+    synchronized void setMediaBridge(RtpAudio.PcmSink sink,
+            java.util.concurrent.BlockingQueue<byte[]> source) {
+        bridgeSink = sink;
+        bridgeSource = source;
+        if (rtpAudio != null) rtpAudio.setBridge(sink, source);
+    }
+
+    synchronized void clearMediaBridge() {
+        bridgeSink = null;
+        bridgeSource = null;
+        if (rtpAudio != null) rtpAudio.setBridge(null, null);
+    }
     private SipMessage incomingInvite;
     // where signalling for the current call goes: the server, or the peer
     // phone itself in LAN direct mode
@@ -122,6 +139,12 @@ final class SipEngine {
 
     private String fromHost() { return directCall ? localIp : serverHost; }
     private String toHost() { return directCall ? peerHost : serverHost; }
+
+    String peerIp() {
+        if (!directCall) return null; // The SIP proxy is not a video peer.
+        if (callDestAddr != null) return callDestAddr.getHostAddress();
+        return peerHost;
+    }
 
     void setMuted(boolean muted) {
         if (rtpAudio != null) rtpAudio.setMuted(muted);
@@ -276,10 +299,13 @@ final class SipEngine {
             listener.onLog("已有通话进行中");
             return;
         }
+        final int attempt = ++dialGeneration;
+        callState = CallState.CALLING;
         new Thread(() -> {
             try {
                 ensureSocket();
                 synchronized (SipEngine.this) {
+                    if (attempt != dialGeneration) return;
                     directCall = false;
                     callDestAddr = serverAddr;
                     callDestPort = serverPort;
@@ -292,10 +318,9 @@ final class SipEngine {
                     inviteCseq = nextCseq();
                     inviteBranch = "z9hG4bK" + randomHex(10);
                     rtpSocket = new DatagramSocket();
-                    callState = CallState.CALLING;
+                    sendInvite(null);
+                    listener.onCallState("CALLING", "正在呼叫 " + targetExt + " …");
                 }
-                sendInvite(null);
-                listener.onCallState("CALLING", "正在呼叫 " + targetExt + " …");
                 final String timeoutCallId = callId;
                 timers.schedule(() -> {
                     if (callState == CallState.CALLING
@@ -306,8 +331,11 @@ final class SipEngine {
                     }
                 }, 60, TimeUnit.SECONDS);
             } catch (Exception e) {
-                listener.onCallState("IDLE", "呼叫失败: " + e.getMessage());
-                resetCall();
+                synchronized (SipEngine.this) {
+                    if (attempt != dialGeneration) return;
+                    resetCall();
+                    listener.onCallState("IDLE", "呼叫失败: " + e.getMessage());
+                }
             }
         }, "sip-call").start();
     }
@@ -320,10 +348,13 @@ final class SipEngine {
             return;
         }
         if (myExt != null && !myExt.isEmpty()) this.ext = myExt;
+        final int attempt = ++dialGeneration;
+        callState = CallState.CALLING;
         new Thread(() -> {
             try {
                 ensureSocket();
                 synchronized (SipEngine.this) {
+                    if (attempt != dialGeneration) return;
                     directCall = true;
                     peerHost = peerIp;
                     callDestAddr = InetAddress.getByName(peerIp);
@@ -338,11 +369,9 @@ final class SipEngine {
                     inviteCseq = nextCseq();
                     inviteBranch = "z9hG4bK" + randomHex(10);
                     rtpSocket = new DatagramSocket();
-                    callState = CallState.CALLING;
+                    sendInvite(null);
+                    listener.onCallState("CALLING", "等待对方接听…");
                 }
-                sendInvite(null);
-                listener.onCallState("CALLING",
-                        "直连呼叫 " + targetExt + "（" + peerIp + "）…");
                 final String timeoutCallId = callId;
                 timers.schedule(() -> {
                     if (callState == CallState.CALLING
@@ -353,8 +382,11 @@ final class SipEngine {
                     }
                 }, 60, TimeUnit.SECONDS);
             } catch (Exception e) {
-                listener.onCallState("IDLE", "直连呼叫失败: " + e.getMessage());
-                resetCall();
+                synchronized (SipEngine.this) {
+                    if (attempt != dialGeneration) return;
+                    resetCall();
+                    listener.onCallState("IDLE", "直连呼叫失败: " + e.getMessage());
+                }
             }
         }, "sip-call-direct").start();
     }
@@ -466,7 +498,7 @@ final class SipEngine {
 
     private synchronized void hangupInternal(boolean notify) {
         try {
-            if (callState == CallState.CALLING) {
+            if (callState == CallState.CALLING && callId != null) {
                 // CANCEL reuses the INVITE branch and CSeq (RFC 3261 9.1)
                 String uri = directCall
                         ? "sip:" + remoteExt + "@" + peerHost + ":" + callDestPort
@@ -521,6 +553,8 @@ final class SipEngine {
     }
 
     private synchronized void resetCall() {
+        dialGeneration++;
+        callId = null;
         callState = CallState.IDLE;
         incomingInvite = null;
         directCall = false;
@@ -557,6 +591,9 @@ final class SipEngine {
         }
         try {
             rtpAudio = new RtpAudio(context, rtpSocket, ip, port);
+            if (bridgeSink != null || bridgeSource != null) {
+                rtpAudio.setBridge(bridgeSink, bridgeSource);
+            }
             rtpAudio.start();
             listener.onLog("音频 -> " + ip + ":" + port);
             final String watchCallId = callId;
@@ -625,6 +662,8 @@ final class SipEngine {
             listener.onLog("对方已确认挂断");
         }
         listener.onLog("<- " + msg.status + " " + msg.reason + " (" + method + ")");
+        if ("INVITE".equals(method) && (!iAmCaller || !msg.header("call-id").equals(callId)
+                || !cseq.equals(inviteCseq + " INVITE") || callState != CallState.CALLING)) return;
         if (pendingKey != null && pendingKey.equals(cseq)) {
             if (msg.status >= 200) {
                 pendingBytes = null;
@@ -751,17 +790,20 @@ final class SipEngine {
                 break;
             }
             case "ACK":
+                if (!msg.header("call-id").equals(callId)) return;
                 ackReceived = true;
                 lastOkBytes = null;
                 listener.onLog("收到 ACK，通话确认");
                 break;
             case "BYE":
                 sendRaw(buildResponse(msg, 200, null, ""), fromAddr, fromPort);
+                if (!msg.header("call-id").equals(callId)) return;
                 resetCall();
                 listener.onCallState("IDLE", "对方已挂断");
                 break;
             case "CANCEL":
                 sendRaw(buildResponse(msg, 200, null, ""), fromAddr, fromPort);
+                if (!msg.header("call-id").equals(callId) || callState != CallState.RINGING_IN) return;
                 if (incomingInvite != null) {
                     sendRaw(buildResponse(incomingInvite, 487, null, ""),
                             fromAddr, fromPort);
@@ -933,7 +975,16 @@ final class SipEngine {
 
     // ---------------- sending / retransmission ----------------
 
+    private final java.util.concurrent.ExecutorService sendExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
     private void sendRaw(String text, InetAddress addr, int port) {
+        // UI thread also sends (hangup); offload to avoid
+        // NetworkOnMainThreadException, single thread keeps order.
+        sendExecutor.execute(() -> doSendRaw(text, addr, port));
+    }
+
+    private void doSendRaw(String text, InetAddress addr, int port) {
         try {
             byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
             DatagramSocket s = socket;

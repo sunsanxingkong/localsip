@@ -1,0 +1,63 @@
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.5.2'
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0'
+        classpath 'org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.1.0'
+    }
+}
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+
+repositories { google(); mavenCentral() }
+
+android {
+    namespace 'com.localsip.app'
+    compileSdk 37
+    defaultConfig {
+        applicationId 'com.localsip.app'
+        minSdk 26
+        targetSdk 34
+        versionCode 30
+        versionName '2.9'
+        manifestPlaceholders = [appLabel: 'LocalSIP', variantName: 'standard']
+    }
+    sourceSets.main {
+        manifest.srcFile 'AndroidManifest.xml'
+        java.srcDirs = ['src']
+        res.srcDirs = ['res']
+        assets.srcDirs = ['assets', 'build/guestAssets']
+    }
+    buildFeatures { compose true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    kotlinOptions { jvmTarget = '1.8' }
+    lint { checkReleaseBuilds false }
+}
+
+dependencies {
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.compose.foundation:foundation:1.8.2'
+    implementation 'top.yukonga.miuix.kmp:miuix:0.4.5'
+}
+
+tasks.register('guestAssets', Sync) {
+    from '../webui/dist'
+    into layout.buildDirectory.dir('guestAssets/ui')
+    // Compress once at build time, not on the phone during a live call.
+    doLast {
+        fileTree(destinationDir).matching { include '**/*.wasm' }.each { module ->
+            // AGP expands files ending in .gz when merging assets.
+            new File(module.path + '.gzip.bin').withOutputStream { raw ->
+                new java.util.zip.GZIPOutputStream(raw).withCloseable { gzip ->
+                    module.withInputStream { gzip << it }
+                }
+            }
+            module.delete()
+        }
+    }
+}
+preBuild.dependsOn guestAssets

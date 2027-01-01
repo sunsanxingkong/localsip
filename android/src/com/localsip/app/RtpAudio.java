@@ -29,6 +29,16 @@ final class RtpAudio {
     long lastPacketAt() { return lastPacketAt; }
     private AudioRecord recorder;
     private AudioTrack player;
+    interface PcmSink { void onPcm(byte[] pcm); }
+    private volatile PcmSink pcmSink;
+    private volatile java.util.concurrent.BlockingQueue<byte[]> pcmSource;
+
+    /** Bridge mode: received audio goes to sink, sent audio comes from source. */
+    void setBridge(PcmSink sink,
+                   java.util.concurrent.BlockingQueue<byte[]> source) {
+        this.pcmSink = sink;
+        this.pcmSource = source;
+    }
     private Thread sendThread;
     private Thread recvThread;
     private final int ssrc = new Random().nextInt();
@@ -77,6 +87,10 @@ final class RtpAudio {
     }
 
     private void sendLoop() {
+        if (pcmSource != null) {
+            sendLoopFromQueue();
+            return;
+        }
         int minBuf = AudioRecord.getMinBufferSize(8000,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         try {
@@ -129,6 +143,73 @@ final class RtpAudio {
         }
     }
 
+    private void sendLoopFromQueue() {
+        byte[] packet = new byte[12 + 160];
+        int seq = new Random().nextInt(60000);
+        long timestamp = new Random().nextInt(1000000);
+        boolean first = true;
+        byte[] pending = new byte[0];
+        while (running) {
+            byte[] pcm = new byte[320];
+            int filled = 0;
+            if (pending.length > 0) {
+                int take = Math.min(pending.length, 320);
+                System.arraycopy(pending, 0, pcm, 0, take);
+                filled = take;
+                byte[] rest = new byte[pending.length - take];
+                System.arraycopy(pending, take, rest, 0, rest.length);
+                pending = rest;
+            }
+            while (filled < 320 && running) {
+                try {
+                    byte[] frame = pcmSource.poll(100,
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
+                    if (frame == null) break;
+                    int take = Math.min(frame.length, 320 - filled);
+                    System.arraycopy(frame, 0, pcm, filled, take);
+                    filled += take;
+                    if (take < frame.length) {
+                        pending = new byte[frame.length - take];
+                        System.arraycopy(frame, take, pending, 0, pending.length);
+                    }
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+            packet[0] = (byte) 0x80;
+            packet[1] = (byte) (first ? 0x80 : 0x00);
+            first = false;
+            packet[2] = (byte) (seq >> 8);
+            packet[3] = (byte) seq;
+            packet[4] = (byte) (timestamp >> 24);
+            packet[5] = (byte) (timestamp >> 16);
+            packet[6] = (byte) (timestamp >> 8);
+            packet[7] = (byte) timestamp;
+            packet[8] = (byte) (ssrc >> 24);
+            packet[9] = (byte) (ssrc >> 16);
+            packet[10] = (byte) (ssrc >> 8);
+            packet[11] = (byte) ssrc;
+            for (int i = 0; i < 160; i++) {
+                short sample = 0;
+                if (!muted && i * 2 + 1 < filled) {
+                    sample = (short) ((pcm[i * 2] & 0xFF) | (pcm[i * 2 + 1] << 8));
+                }
+                packet[12 + i] = G711.encodeMuLaw(sample);
+            }
+            seq = (seq + 1) & 0xFFFF;
+            timestamp += 160;
+            try {
+                socket.send(new DatagramPacket(packet, packet.length,
+                        remoteIp, remotePort));
+            } catch (Exception e) {
+                if (!running) break;
+            }
+            if (filled == 0) {
+                try { Thread.sleep(20); } catch (InterruptedException e) { return; }
+            }
+        }
+    }
+
     private void recvLoop() {
         int minBuf = AudioTrack.getMinBufferSize(8000,
                 AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -177,7 +258,13 @@ final class RtpAudio {
                 pcm[i * 2] = (byte) s;
                 pcm[i * 2 + 1] = (byte) (s >> 8);
             }
-            if (player != null) player.write(pcm, 0, samples * 2);
+            if (pcmSink != null) {
+                byte[] frame = new byte[samples * 2];
+                System.arraycopy(pcm, 0, frame, 0, frame.length);
+                pcmSink.onPcm(frame);
+            } else if (player != null) {
+                player.write(pcm, 0, samples * 2);
+            }
         }
     }
 }

@@ -1,19 +1,17 @@
 #!/bin/sh
-# Build LocalSIP.apk without Gradle: javac + d8 + aapt2 + apksigner.
-# Needs a JDK 17+ and Android SDK build-tools + platform android-34.
+# Build the Android app with Gradle 8.10.2, then sign with the existing key.
+# Needs a JDK 21 and Android SDK build-tools + platform android-37.
 # Override locations with JAVA_HOME / ANDROID_SDK / BUILD_TOOLS_VERSION.
 set -e
 cd "$(dirname "$0")"
 
 JAVA_HOME="${JAVA_HOME:-$HOME/tools/jdk-21.0.13+9}"
-ANDROID_SDK="${ANDROID_SDK:-$HOME/tools/android-sdk}"
+ANDROID_SDK="${ANDROID_SDK:-${ANDROID_HOME:-$HOME/tools/android-sdk}}"
 BT="$ANDROID_SDK/build-tools/${BUILD_TOOLS_VERSION:-37.0.0}"
-ANDROID_JAR="$ANDROID_SDK/platforms/android-34/android.jar"
 export JAVA_HOME
 PATH="$JAVA_HOME/bin:$PATH"
 
-rm -rf build
-mkdir -p build/classes build/dex
+mkdir -p build
 
 # Generate the web-guest HTTPS certificate locally (never committed).
 CERT_JAVA=src/com/localsip/app/CertData.java
@@ -48,17 +46,7 @@ pathlib.Path(sys.argv[2]).write_text(
 PYEOF
 fi
 
-echo "[1/5] javac"
-find src -name '*.java' > build/sources.txt
-javac -encoding UTF-8 --release 8 \
-  -classpath "$ANDROID_JAR" -d build/classes @build/sources.txt
-
-echo "[2/5] d8"
-"$BT/d8" --min-api 26 --lib "$ANDROID_JAR" --output build/dex \
-  $(find build/classes -name '*.class')
-
-echo "[3/5] aapt2 link"
-mkdir -p build/res res/drawable
+mkdir -p res/drawable
 if [ ! -f res/drawable/ic_launcher.png ]; then
   python3 - <<'PYEOF'
 import struct, zlib
@@ -82,16 +70,32 @@ png = (b"\x89PNG\r\n\x1a\n"
 open("res/drawable/ic_launcher.png", "wb").write(png)
 PYEOF
 fi
-"$BT/aapt2" compile --dir res -o build/res.zip
-"$BT/aapt2" link -o build/unsigned.apk -I "$ANDROID_JAR" \
-  --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 7 --version-name 1.6 build/res.zip
-
-echo "[4/5] add dex + zipalign"
-(cd build/dex && zip -q ../unsigned.apk classes.dex)
-"$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
-
-echo "[5/5] sign"
+case "${1:-standard}" in
+  standard) OUT="../LocalSIP-2.9.apk" ;;
+  *) echo "2.9 只构建合并后的标准版" >&2; exit 2 ;;
+esac
+if [ ! -f ../webui/dist/index.html ]; then
+  echo '先构建 webui，缺少离线 Miuix 资源' >&2; exit 1
+fi
+# AGP 8.x expects an integer platform id. SDK 37.0 packages ship with
+# a dotted id. Keep the SDK untouched and adapt only its local metadata.
+export ANDROID_HOME="$ANDROID_SDK"
+if [ -d "$ANDROID_SDK/platforms/android-37.0" ]; then
+  compat="$PWD/build/sdk-compat"
+  mkdir -p "$compat/platforms/android-37"
+  for item in build-tools platform-tools licenses; do
+    ln -sfn "$ANDROID_SDK/$item" "$compat/$item"
+  done
+  for item in "$ANDROID_SDK/platforms/android-37.0/"*; do
+    case "$item" in */source.properties|*/package.xml) continue ;; esac
+    ln -sfn "$item" "$compat/platforms/android-37/"
+  done
+  sed 's/ApiLevel=37\.0/ApiLevel=37/' "$ANDROID_SDK/platforms/android-37.0/source.properties" > "$compat/platforms/android-37/source.properties"
+  export ANDROID_HOME="$compat"
+fi
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+"${GRADLE:-gradle}" assembleRelease
+OUT_APK=$(ls build/outputs/apk/release/*-unsigned.apk)
 if [ ! -f localsip.keystore ]; then
   keytool -genkeypair -keystore localsip.keystore -alias localsip \
     -keyalg RSA -keysize 2048 -validity 10000 \
@@ -99,7 +103,7 @@ if [ ! -f localsip.keystore ]; then
     -dname "CN=LocalSIP, O=LocalSIP, C=CN" >/dev/null 2>&1
 fi
 "$BT/apksigner" sign --ks localsip.keystore --ks-pass pass:localsip \
-  --key-pass pass:localsip --out ../LocalSIP-1.6.apk build/aligned.apk
-"$BT/apksigner" verify ../LocalSIP-1.6.apk
-echo "Built ../LocalSIP-1.6.apk"
-ls -l ../LocalSIP-1.6.apk
+  --key-pass pass:localsip --out "$OUT" "$OUT_APK"
+"$BT/apksigner" verify "$OUT"
+echo "Built $OUT"
+ls -l "$OUT"
