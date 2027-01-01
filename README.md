@@ -146,4 +146,4 @@ CHROME=/path/to/chromium bash tests/check_ui.sh  # 需 Node.js 和 puppeteer-cor
 
 ## License
 
-MITNC (MIT Non-Commercial): free for non-commercial use; commercial use requires prior written permission. See LICENSE.
+MITNC (MIT + No Claude): MIT terms, except Claude (Anthropic) and systems powered by Claude may not use this software or its source code without prior written permission. See LICENSE.
